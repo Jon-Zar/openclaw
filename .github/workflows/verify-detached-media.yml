@@ -1,4 +1,4 @@
-name: Verify detached media at f87141e
+name: Verify detached media with the SQLite host broker
 
 on:
   push:
@@ -16,24 +16,26 @@ jobs:
       CI: "true"
       GIT_TERMINAL_PROMPT: "0"
       HUSKY: "0"
-      TARGET_SHA: f87141e2612fbc2944e0d3dd4a6e5a2a4aec02a3
+      TARGET_SHA: dec0e7fc042a2b3dd4f1e77c574894fb549f9173
     defaults:
       run:
         shell: bash
     steps:
-      - name: Fetch the public PR branch anonymously and verify the commit
+      - name: Verify the isolated test commit and SQLite test registry
         run: |
           set -euo pipefail
           git init --quiet .
           git remote add origin https://github.com/Jon-Zar/openclaw.git
-          git fetch --depth=1 --no-tags origin refs/heads/fix/detached-image-worktree-211749
+          git fetch --depth=2 --no-tags origin refs/heads/verify/detached-media-f87141e
           fetched="$(git rev-parse FETCH_HEAD)"
-          if [[ "$fetched" != "$TARGET_SHA" ]]; then
-            echo "::error::PR branch moved to $fetched. Review the new commit first."
+          if [[ "$fetched" != "$GITHUB_SHA" || "$(git rev-parse FETCH_HEAD^)" != "$TARGET_SHA" ]]; then
+            echo "::error::Verification branch or parent changed. Review the new revision first."
             exit 1
           fi
           git checkout --detach --quiet "$TARGET_SHA"
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test "$(git rev-parse HEAD:test/vitest/vitest.database-worker-core-paths.mjs)" = "9ad2b885834b4bc0ee60f9f33168ca14f05600a4"
+          printf 'Verified test registry: %s\n' "$(git hash-object test/vitest/vitest.database-worker-core-paths.mjs)"
           git status --short
           git diff --exit-code --quiet HEAD --
           printf 'Workflow commit: %s\nTested source: %s\n' "$GITHUB_SHA" "$TARGET_SHA"
@@ -77,6 +79,13 @@ jobs:
             src/agents/sandbox/context.managed-custody.test.ts \
             src/agents/plugin-tool-execution.test.ts --maxWorkers=1
 
+      - name: Test the database worker registry
+        id: registry
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          pnpm test test/scripts/database-worker-registry.test.ts --maxWorkers=1
+
       - name: Build OpenClaw at the verified source revision
         id: build
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
@@ -94,6 +103,7 @@ jobs:
           SOURCE_RESULT: ${{ steps.source.outcome }}
           MEDIA_RESULT: ${{ steps.media.outcome }}
           SANDBOX_RESULT: ${{ steps.sandbox.outcome }}
+          REGISTRY_RESULT: ${{ steps.registry.outcome }}
           BUILD_RESULT: ${{ steps.build.outcome }}
         run: |
           {
@@ -102,6 +112,7 @@ jobs:
             printf '| Source and toolchain | %s |\n' "$SOURCE_RESULT"
             printf '| Media tests | %s |\n' "$MEDIA_RESULT"
             printf '| Sandbox tests | %s |\n' "$SANDBOX_RESULT"
+            printf '| Registry tests | %s |\n' "$REGISTRY_RESULT"
             printf '| Package build | %s |\n' "$BUILD_RESULT"
             printf '\nThe separate live Gateway test remains pending. See the test logs for coverage and skips.\n'
           } >> "$GITHUB_STEP_SUMMARY"

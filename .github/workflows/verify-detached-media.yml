@@ -16,7 +16,7 @@ jobs:
       CI: "true"
       GIT_TERMINAL_PROMPT: "0"
       HUSKY: "0"
-      TARGET_SHA: dec0e7fc042a2b3dd4f1e77c574894fb549f9173
+      TARGET_SHA: 36ff795f86ff72581e9cb3a1d82e55e663033948
     defaults:
       run:
         shell: bash

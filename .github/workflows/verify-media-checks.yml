@@ -19,7 +19,7 @@ jobs:
       CI: "true"
       HUSKY: "0"
       GIT_TERMINAL_PROMPT: "0"
-      TEST_BRANCH_BASE: 96f50f3b1bb6e3ada6e13ba9cfa5408acbb4706e
+      TEST_BRANCH_BASE: c3adf58e9db06e741e73c6ad5efea38f71147f69
       TARGET_SHA: 688e8ee3413ec1a24d91dc068c60b748e35abb22
 
     steps:
@@ -28,16 +28,15 @@ jobs:
           set -euo pipefail
           git init --quiet .
           git remote add origin https://github.com/Jon-Zar/openclaw.git
-          git fetch --quiet --depth=3 --no-tags origin refs/heads/verify/docker-media-688e8ee
+          git fetch --quiet --depth=4 --no-tags origin refs/heads/verify/docker-media-688e8ee
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
           test "$(git show -s --format=%P FETCH_HEAD)" = "$TEST_BRANCH_BASE"
-          test "$(git rev-parse FETCH_HEAD^^)" = "$TARGET_SHA"
+          test "$(git rev-parse FETCH_HEAD^^^)" = "$TARGET_SHA"
           test "$(git diff --no-renames --name-only "$TEST_BRANCH_BASE" "$GITHUB_SHA")" = ".github/workflows/verify-media-checks.yml"
           test "$(git ls-remote --exit-code origin refs/heads/fix/detached-image-worktree-211749 | cut -f1)" = "$TARGET_SHA"
           git checkout --quiet --detach "$TARGET_SHA"
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-          printf 'Testing source %s using workflow commit %s
-' "$TARGET_SHA" "$GITHUB_SHA"
+          printf 'Testing source %s using workflow commit %s\n' "$TARGET_SHA" "$GITHUB_SHA"
 
       - name: Install frozen dependencies with the repository setup action
         uses: ./.github/actions/setup-node-env
@@ -82,18 +81,11 @@ jobs:
         run: |
           set -euo pipefail
           {
-            printf 'Source `%s`
-
-' "$TARGET_SHA"
-            printf '| Command | Result |
-| --- | --- |
-'
-            printf '| `pnpm tsgo:core` | %s |
-' "$TYPES"
-            printf '| `pnpm lint` | %s |
-' "$LINT"
-            printf '| `pnpm format:check` | %s |
-' "$FORMAT"
+            printf 'Source `%s`\n\n' "$TARGET_SHA"
+            printf '| Command | Result |\n| --- | --- |\n'
+            printf '| `pnpm tsgo:core` | %s |\n' "$TYPES"
+            printf '| `pnpm lint` | %s |\n' "$LINT"
+            printf '| `pnpm format:check` | %s |\n' "$FORMAT"
           } >> "$GITHUB_STEP_SUMMARY"
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           git diff --exit-code --quiet HEAD --

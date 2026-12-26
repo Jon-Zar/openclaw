@@ -1,0 +1,839 @@
+name: Detached image delivery through Gateway and Docker
+
+on:
+  push:
+    branches: [verify/docker-media-688e8ee]
+    paths: [.github/workflows/verify-docker-media.yml]
+
+permissions: {}
+
+jobs:
+  docker:
+    if: github.repository == 'Jon-Zar/openclaw' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CI: "true"
+      HUSKY: "0"
+      GIT_TERMINAL_PROMPT: "0"
+      TARGET_SHA: 688e8ee3413ec1a24d91dc068c60b748e35abb22
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check revision and Docker on a fresh public runner
+        run: |
+          set -euo pipefail
+          git init --quiet .
+          git remote add origin https://github.com/Jon-Zar/openclaw.git
+          git fetch --quiet --depth=2 --no-tags origin refs/heads/verify/docker-media-688e8ee
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD^)" = "$TARGET_SHA"
+          test "$(git diff --name-only "$TARGET_SHA" "$GITHUB_SHA")" = ".github/workflows/verify-docker-media.yml"
+          git checkout --quiet --detach "$TARGET_SHA"
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          docker version --format 'Docker server {{.Server.Version}}'
+          echo "QA source $TARGET_SHA"
+      - name: Install the repository toolchain and frozen dependencies
+        uses: ./.github/actions/setup-node-env
+        with:
+          node-version: "24.22.1"
+          cache-mode: "off"
+          frozen-lockfile: "true"
+      - name: Prepare temporary test fixtures outside the source tree
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = v24.22.1
+          test "$(pnpm --version)" = 12.15.0
+          mkdir -m 700 "$RUNNER_TEMP/qa-engine"
+          cd "$RUNNER_TEMP/qa-engine"
+          cat > docker-media.e2e.test.ts <<'QA_FILE_END'
+          import { execFileSync } from "node:child_process";
+          import { createServer, type ServerResponse } from "node:http";
+          import { appendFileSync } from "node:fs";
+          import { readFile } from "node:fs/promises";
+          import path from "node:path";
+          import { text } from "node:stream/consumers";
+          import { setTimeout as sleep } from "node:timers/promises";
+          import { describe, it } from "vitest";
+          import { extractCurrentRuntimeContextTexts } from "../../../../extensions/qa-lab/api.js";
+          import { readMockRequests, useMediaGateway } from "./media-gateway.test-support.js";
+          import { listen } from "./media-http.test-support.js";
+          import { createManagedChild, makeSource, setQaWorkspace } from "./managed-child.js";
+          import {
+            digest, ensure, expected, fixture, fixtureB64, type Event, origin, forChild, completion,
+            verifyFollowup, linkedTool, readProof, parseReceipt,
+          } from "./proof-checks.js";
+
+          const model = "mock-openai/gpt-5.6-luna";
+          const ref = "688e8ee3413ec1a24d91dc068c60b748e35abb22";
+          const report = path.resolve(import.meta.dirname, "../../../../qa-docker-attest.jsonl");
+          const record = (dir: string, step: string, data: Record<string,unknown> = {}) =>
+            appendFileSync(report, JSON.stringify({dir,step,ref,at:Date.now(),...data}) + "\n", {mode:0o600});
+
+          function verifyMount(prefix: string, image: string, projectionHash: unknown) {
+            const docker = (...args: string[]) => execFileSync("docker",args,{
+              encoding:"utf8",timeout:10_000,stdio:["ignore","pipe","pipe"],
+            }).trim();
+            const ids = docker("ps","--all","--quiet","--filter","name=" + prefix).split("\n").filter(Boolean);
+            ensure(ids.length > 0, "missing-test-container");
+            const matches = ids.filter(id => {
+              const values = docker("inspect","--type","container","--format",
+                "{{.Name}}\n{{.Config.Image}}\n{{.HostConfig.NetworkMode}}\n{{json .Mounts}}",id).split("\n");
+              if (!values[0].startsWith("/"+prefix) || values[1] !== image || values[2] !== "none") return false;
+              const mounts = JSON.parse(values[3]) as {Source:string;Destination:string;RW:boolean}[];
+              return mounts.some(m => m.Destination === "/workspace" && m.RW && digest(m.Source) === projectionHash);
+            });
+            ensure(matches.length === 1, "missing-or-ambiguous-workspace-mount");
+          }
+
+          async function provider() {
+            let requests = 0, served = 0;
+            let pending: ServerResponse | undefined;
+            const server = createServer((req,res) => {
+              void (async () => {
+                if (req.method !== "POST" || req.url !== "/v1/images/generations") {
+                  res.writeHead(404).end();
+                  return;
+                }
+                requests++;
+                const body = JSON.parse(await text(req));
+                if (requests !== 1 || body.model !== "gpt-image-1" || typeof body.prompt !== "string") {
+                  res.writeHead(400).end();
+                  return;
+                }
+                pending = res;
+              })().catch(() => res.writeHead(400).end());
+            });
+            const listener = await listen(server);
+            return {
+              base:listener.url, stop:listener.stop,
+              held:() => Boolean(pending && !pending.destroyed && !pending.writableEnded && requests === 1 && !served),
+              once:() => requests === 1 && served === 1,
+              release:() => {
+                ensure(pending && !pending.destroyed && !pending.writableEnded && requests === 1 && served === 0, "image-not-pending");
+                served++;
+                pending.writeHead(200,{"content-type":"application/json"}).end(JSON.stringify({data:[{b64_json:fixtureB64}]}));
+              },
+            };
+          }
+
+          async function until<T>(fn: () => Promise<T | undefined>, ms: number) {
+            const end = performance.now()+ms;
+            do {
+              const value = await fn();
+              if (value !== undefined) return value;
+              await sleep(150);
+            } while (performance.now() < end);
+            throw new Error("wait-expired");
+          }
+
+          describe("Detached image read through an actual Gateway and Docker", () => {
+            const lab = useMediaGateway();
+            for (const dir of ["root", "chapters/one"]) {
+              it("reopens original bytes in the same child at " + dir, {timeout:360_000}, async () => {
+                let phase = "setup";
+                const mark = (step:string, data:Record<string,unknown> = {}) => {
+                  phase = step;
+                  record(dir,step,data);
+                };
+                try {
+                  mark("begin", {bytes:fixture.length,sha256:expected});
+                  const repo = await makeSource();
+                  lab.track(repo.cleanup);
+                  const png = await provider();
+                  lab.track(png.stop);
+                  const uid = process.getuid!(), gid = process.getgid!();
+                  ensure(uid > 0 && gid > 0, "nonroot-required");
+                  const imageTag = process.env.OC_PROOF_IMAGE, prefix = process.env.OC_PROOF_PREFIX;
+                  ensure(imageTag && /^oc-qa-media:[0-9a-f]{12}$/u.test(imageTag) &&
+                    prefix && prefix === "oc-qm-" + imageTag.split(":")[1] + "-", "unverified-test-image");
+                  const {mock, gateway} = await lab.start({
+                    primaryModel:model, alternateModel:model,
+                    mutateConfig:config => {
+                      setQaWorkspace(config,repo.path);
+                      const image = config.models?.providers?.openai;
+                      ensure(image && new URL(png.base).hostname === "127.0.0.1", "loopback-image-provider-required");
+                      image.baseUrl = png.base + "/v1";
+                      (image.request ??= {}).allowPrivateNetwork = true;
+                      const defaults = config.agents!.defaults!;
+                      (defaults.mediaModels ??= {}).image = { primary:"openai/gpt-image-1" };
+                      defaults.skipBootstrap = true;
+                      defaults.sandbox = {
+                        mode:"all",scope:"session",backend:"docker",workspaceAccess:"rw",
+                        docker: {
+                          image:imageTag,
+                          containerPrefix:prefix,
+                          user:String(uid)+":"+String(gid),network:"none",
+                        },
+                        browser:{enabled:false},prune:{idleHours:0,maxAgeDays:0},
+                      };
+                      const permitted = ["image_generate","exec"];
+                      const tools = (config.tools ??= {});
+                      tools.codeMode = false;
+                      tools.toolSearch = false;
+                      tools.exec = {host:"sandbox",mode:"full"};
+                      tools.elevated = {enabled:false};
+                      tools.sandbox = {tools:{allow:permitted}};
+                      tools.subagents = {tools:{allow:permitted}};
+                      return config;
+                    },
+                  });
+                  ensure(new URL(mock.baseUrl).hostname === "127.0.0.1", "loopback-model-required");
+                  mark("gateway-ready");
+                  const child = await createManagedChild(gateway,repo.path,dir === "root" ? "" : dir);
+                  mark("registered-parent-and-child");
+                  const trace = async () => {
+                    const raw = await readFile(path.join(gateway.tempRoot,"state","docker-proof.jsonl"),"utf8")
+                      .catch((e:NodeJS.ErrnoException) => { if (e.code === "ENOENT") return ""; throw e; });
+                    return raw.split("\n").slice(0,-1).map(line => JSON.parse(line) as Event);
+                  };
+                  const first = await child.turn("DOCKER_IMAGE_PROOF");
+                  mark("generating-turn-ended");
+                  const initial = await readMockRequests(mock.baseUrl);
+                  const generation = linkedTool(initial,"image_generate");
+                  ensure(generation.output.includes("Background task started for image generation") &&
+                    !initial.some(r => r.plannedToolName === "exec"), "background-request-absent");
+                  await until(async () => png.held() ? true : undefined, 30_000);
+                  const prior = await until(async () => {
+                    const rows = await trace();
+                    const matched = forChild(rows,child);
+                    if (!matched.some(r => r.event === "closed" && matched.some(m => m.event === "media" && m.bridge === r.bridge))) return;
+                    return {rows,allowed:origin(rows,child,dir)};
+                  }, 20_000);
+                  mark("admitted-original-closed-while-png-held", {
+                    docker:true,managed:true,rw:true,distinct:true,noOverride:true,canonical:true,
+                  });
+                  ensure(png.held(), "lost-delayed-response");
+                  const cursor = initial.at(-1)!.cursor;
+                  png.release();
+                  mark("released-provider");
+                  const rel = await until(async () => {
+                    const current = await readMockRequests(mock.baseUrl,cursor);
+                    ensure(!current.some(r => r.plannedToolName === "exec"), "unrequested-early-exec");
+                    for (const r of current) {
+                      const extra = Array.isArray(r.body.input) ? extractCurrentRuntimeContextTexts(r.body.input) : [];
+                      const texts = [r.allInputText, ...extra];
+                      if (texts.some(t => t.includes("Sandbox copy unavailable"))) throw new Error("sandbox-copy-unavailable");
+                      if (texts.some(t => /sourceTool=image_generate|^source:\s*image_generation\s*$/mu.test(t)) &&
+                          texts.some(t => t.includes("Sandbox file:"))) return parseReceipt(texts);
+                    }
+                  }, 90_000);
+                  const after = await trace();
+                  const transfer = completion(forChild(after.slice(prior.rows.length),child),prior.allowed,rel);
+                  mark("fresh-bridge-and-receipt",{detached:true,fresh:true,matchingReceipt:true});
+                  await child.verify();
+                  const requests = await readMockRequests(mock.baseUrl);
+                  ensure(!requests.some(r => r.plannedToolName === "exec"),"early-execution");
+                  const baseline = (await trace()).length;
+                  mark("followup");
+                  const second = await child.turn("DOCKER_READ_PROOF RELPATH=" + rel);
+                  ensure(first !== second && png.once(), "repeated-request-or-turn");
+                  const followup = await readMockRequests(mock.baseUrl,requests.at(-1)!.cursor);
+                  const proof = readProof(followup,rel);
+                  verifyFollowup(forChild((await trace()).slice(baseline),child),transfer.base,transfer.fresh);
+                  verifyMount(prefix,imageTag,transfer.base.root);
+                  await child.verify();
+                  const final = await readMockRequests(mock.baseUrl);
+                  ensure(final.filter(r => r.plannedToolName === "image_generate").length === 1 &&
+                    final.filter(r => r.plannedToolName === "exec").length === 1 &&
+                    !final.some(r => r.allInputText.includes("Sandbox copy unavailable")), "unexpected-repeat-or-copy-warning");
+                  mark("pass",{verifiedMount:true,networkNone:true,sameChild:true,distinctTurn:true,containerRead:true,...proof});
+                } catch (e) {
+                  const code = e instanceof Error && /^[a-z][a-z-]{1,65}$/u.test(e.message) ? e.message : "fixture-error";
+                  record(dir,"failed",{phase,code});
+                  throw e;
+                }
+              });
+            }
+          });
+          QA_FILE_END
+          cat > managed-child.ts <<'QA_FILE_END'
+          import { execFile } from "node:child_process";
+          import { randomUUID } from "node:crypto";
+          import fs from "node:fs/promises";
+          import os from "node:os";
+          import path from "node:path";
+          import { promisify } from "node:util";
+          import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+
+          type Gateway = {
+            call: (method: string, params: unknown, options?: { timeoutMs: number }) => Promise<unknown>;
+          };
+          type Entry = {
+            key: string;
+            sessionId: string;
+            parentSessionKey?: string;
+            parentSessionId?: string;
+            spawnDepth?: number;
+            spawnedCwd?: string;
+            spawnedWorkspaceDir?: string;
+            worktree?: { id: string; branch: string; repoRoot: string };
+          };
+          type Created = {
+            ok: boolean;
+            key: string;
+            sessionId: string;
+            entry: Entry;
+            worktree?: { id: string; branch: string; path: string };
+          };
+          type RecordRow = {
+            id: string;
+            name: string;
+            path: string;
+            branch: string;
+            repoRoot: string;
+            ownerKind: string;
+            ownerId: string;
+            removedAt?: number;
+          };
+          function check(condition: unknown, error: string): asserts condition {
+            if (!condition) throw new Error(error);
+          }
+          const exec = promisify(execFile);
+          async function git(repo: string, ...args: string[]) {
+            const result = await exec("git", ["-C", repo, ...args], { encoding: "utf8" });
+            return result.stdout.trimEnd();
+          }
+
+          export async function makeSource() {
+            const repo = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "qa-media-source-"));
+            const cleanup = () => fs.rm(repo, { recursive: true, force: true });
+            try {
+              await git(repo, "init", "-b", "main");
+              await git(repo, "config", "user.email", "qa@example.invalid");
+              await git(repo, "config", "user.name", "OpenClaw QA");
+              await fs.mkdir(path.join(repo, "chapters", "one"), { recursive: true });
+              await fs.writeFile(path.join(repo, "README.md"), "Root fixture\n");
+              await fs.writeFile(path.join(repo, "chapters", "one", "README.md"), "Nested fixture\n");
+              await git(repo, "add", "README.md", "chapters/one/README.md");
+              await git(repo, "commit", "-m", "Initialize disposable QA source");
+              return { path: repo, cleanup };
+            } catch (error) {
+              await cleanup();
+              throw error;
+            }
+          }
+
+          // The sandbox must admit the selected source through its configured agent workspace.
+          export function setQaWorkspace(config: OpenClawConfig, repo: string) {
+            const agents = (config.agents ??= {});
+            (agents.defaults ??= {}).workspace = repo;
+            const qa = agents.entries?.qa;
+            check(qa, "missing QA agent");
+            qa.workspace = repo;
+            return config;
+          }
+
+          export async function createManagedChild(gateway: Gateway, repo: string, relative: string) {
+            check(["", ".", "chapters/one"].includes(relative), "invalid QA working directory");
+            const name = "qa-media-" + randomUUID().slice(0, 12);
+            const options = { timeoutMs: 45_000 };
+            const parent = (await gateway.call("sessions.create", {
+              agentId: "qa", label: name + "-parent", cwd: repo,
+            }, options)) as Created;
+            check(parent.ok && parent.key && parent.sessionId, "parent session unavailable");
+            const child = (await gateway.call("sessions.create", {
+              agentId: "qa", parentSessionKey: parent.key, spawnDepth: 1,
+              worktree: true, worktreeName: name, worktreeBaseRef: "main", cwd: path.join(repo, relative),
+            }, options)) as Created;
+            const { key, sessionId, entry, worktree } = child;
+            check(child.ok && key && sessionId && key !== parent.key && sessionId !== parent.sessionId,
+              "distinct child session unavailable");
+            check(entry.parentSessionKey === parent.key && entry.parentSessionId === parent.sessionId &&
+              entry.spawnDepth === 1, "incorrect child lineage");
+            check(worktree?.id && worktree.path && worktree.branch === "openclaw/" + name,
+              "no managed checkout");
+            const root = await fs.realpath(worktree.path);
+            const cwd = path.join(root, relative);
+            check(root !== repo && (await fs.realpath(cwd)) === cwd, "checkout root or cwd mismatch");
+            check((await git(cwd, "rev-parse", "HEAD")) === (await git(repo, "rev-parse", "main")),
+              "unexpected checkout revision");
+            function verifyEntry(row?: Entry) {
+              check(row?.sessionId === sessionId && row.parentSessionKey === parent.key,
+                "child session changed");
+              check(row.spawnedCwd === cwd && row.spawnedWorkspaceDir === undefined,
+                "unexpected child working directory or explicit workspace");
+              check(row.worktree?.id === worktree!.id && row.worktree.branch === worktree!.branch &&
+                row.worktree.repoRoot === repo, "child worktree binding mismatch");
+            }
+            verifyEntry(entry);
+            async function verify() {
+              const { worktrees } = (await gateway.call("worktrees.list", {}, options)) as {
+                worktrees: RecordRow[];
+              };
+              const record = worktrees.find((row) => row.id === worktree!.id);
+              check(record?.ownerKind === "session" && record.ownerId === key &&
+                record.removedAt === undefined && record.name === name && record.repoRoot === repo &&
+                record.branch === worktree!.branch && record.path === root, "worktree owner mismatch");
+              const { sessions } = (await gateway.call("sessions.list", {
+                agentId: "qa", excludeSubagents: false,
+              }, options)) as { sessions: Entry[] };
+              verifyEntry(sessions.find((row) => row.key === key));
+            }
+            await verify();
+            const completed = new Set<string>();
+            async function turn(message: string) {
+              const started = (await gateway.call("chat.send", {
+                sessionKey: key, message, deliver: false, idempotencyKey: randomUUID(),
+              }, options)) as { runId?: string; status?: string };
+              check(started.status === "started" && started.runId && !completed.has(started.runId),
+                "child turn did not start a distinct run");
+              const terminal = (await gateway.call("agent.wait", {
+                runId: started.runId, timeoutMs: 90_000,
+              }, { timeoutMs: 95_000 })) as { status?: string };
+              check(terminal.status === "ok", "child run did not finish successfully");
+              completed.add(started.runId);
+              await verify();
+              return started.runId;
+            }
+            return { key, parentKey: parent.key, sessionId, worktreeId: worktree.id, root, cwd, verify, turn };
+          }
+          QA_FILE_END
+          cat > planner.py <<'QA_FILE_END'
+          """Add two deterministic tasks and a completion acknowledgement to the QA mock only."""
+          import hashlib
+          from pathlib import Path
+
+          server = Path("extensions/qa-lab/src/providers/mock-openai/server.ts")
+          original = server.read_bytes()
+          if hashlib.sha256(original).hexdigest() != "6f902cd1af5ac47020a61f35118c60313e9905f2fa5d21a73f7c5fa90639491f":
+              raise SystemExit("Expected the pinned, unmodified QA model fixture")
+          source = original.decode()
+
+          def replace_once(key, value):
+              global source
+              if source.count(key) != 1:
+                  raise SystemExit("Ambiguous QA fixture anchor")
+              source = source.replace(key, value)
+
+          # Keep the original request log, tool routing and transport. Only the ordinary mock
+          # model's decisions change. Shell output must come from a later tool result.
+          replace_once("  extractLastUserText,\n", "  extractLastUserText,\n  extractCurrentRuntimeContextTexts,\n")
+          anchor = "      if (failedRead) {\n        events = failedRead;"
+          replace_once(anchor, r'''      const dockerProof = () => {
+                  if (requestKind === "compaction-summary") return;
+                  // The transcript can contain both earlier prompts and completed tools.
+                  // Only the current user request is allowed to start a tool call.
+                  const wake = (text: string) =>
+                    /sourceTool=image_generate\b|^source:\s*image_generation\s*$/mu.test(text);
+                  if (buildImageGenerationCompletionReply(input) || wake(currentPrompt) ||
+                      extractCurrentRuntimeContextTexts(input).some(wake)) {
+                    return buildAssistantEvents("DOCKER_WAKE_RECEIVED");
+                  }
+                  if (hasToolOutput(input)) {
+                    // Delta continuations sometimes include just a tool call ID with its output.
+                    const previous = findPlan(extractToolOutputCallId(input));
+                    const issuedFor = previous ? splitMockConversationContext(previous.prompt).current : currentPrompt;
+                    if (/\bDOCKER_READ_PROOF\b/u.test(issuedFor)) {
+                      return buildAssistantEvents("DOCKER_READ_TURN_ENDED");
+                    }
+                    if (/\bDOCKER_IMAGE_PROOF\b/u.test(issuedFor)) {
+                      return buildAssistantEvents("DOCKER_IMAGE_TURN_ENDED");
+                    }
+                    return;
+                  }
+                  if (/\bDOCKER_READ_PROOF\b/u.test(currentPrompt)) {
+                    const rel = /(?:^|\s)RELPATH=([-A-Za-z0-9._/]+)(?=\s|$)/u.exec(currentPrompt)?.[1];
+                    if (!rel || !/^media\/inbound\/openclaw-staged-[0-9a-f-]{36}\/[-a-zA-Z0-9._]+\.png$/u.test(rel)) {
+                      return buildAssistantEvents("DOCKER_READ_INVALID_RELPATH");
+                    }
+                    if (resolveCodeModeExecSurface(toolDeclarationBody) !== null ||
+                        !canCallScenarioTool(toolDeclarationBody, "exec")) {
+                      return buildAssistantEvents("DOCKER_READ_REQUIRES_SHELL_EXEC");
+                    }
+                    // The receipt is relative to the sandbox root even at a nested cwd.
+                    const file = "'/workspace/" + rel + "'";
+                    const command = [
+                      "test -f /.dockerenv",
+                      "grep -Eq ' /workspace ' /proc/self/mountinfo",
+                      "test -f " + file,
+                      "test ! -L " + file,
+                      "bytes=$(wc -c < " + file + ")",
+                      "sum=$(sha256sum < " + file + ")",
+                      "printf 'CONTAINER_READ %s %s\\n' \"$bytes\" \"${sum%% *}\"",
+                    ].join(" && ");
+                    return buildScenarioToolCallEvents(toolDeclarationBody, "exec", {
+                      command, host: "sandbox", yieldMs: 120_000,
+                    });
+                  }
+                  if (/\bDOCKER_IMAGE_PROOF\b/u.test(currentPrompt)) {
+                    if (resolveCodeModeExecSurface(toolDeclarationBody) !== null ||
+                        !canCallScenarioTool(toolDeclarationBody, "image_generate")) {
+                      return buildAssistantEvents("DOCKER_IMAGE_TOOL_UNAVAILABLE");
+                    }
+                    return buildScenarioToolCallEvents(toolDeclarationBody, "image_generate", {
+                      prompt: "A QA lighthouse on a dark sea with a tiny protocol droid silhouette.",
+                      filename: "qa-lighthouse.png",
+                      size: "1024x1024",
+                    });
+                  }
+                };
+                const proofEvents = dockerProof();
+                if (proofEvents) {
+                  events = proofEvents;
+                } else if (failedRead) {
+                  events = failedRead;''')
+          server.write_text(source)
+          print("Installed QA model decisions for the detached-media test")
+          QA_FILE_END
+          cat > proof-checks.ts <<'QA_FILE_END'
+          import { createHash } from "node:crypto";
+
+          export const fixtureB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+          export const fixture = Buffer.from(fixtureB64, "base64");
+          export const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+          export const expected = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460";
+          export function ensure(ok: unknown, label: string): asserts ok {
+            if (!ok) throw new Error(label);
+          }
+          ensure(fixture.length === 68 && digest(fixture) === expected, "png-byte-contract");
+          export type Event = { event: string; bridge: string; [key: string]: unknown };
+          type Identity = { key: string; sessionId: string; root: string; cwd: string; worktreeId: string };
+          type ModelRequest = {
+            cursor: number; plannedToolName?: string; plannedToolCallId?: string; plannedToolItemId?: string;
+            toolOutputCallId?: string; toolOutputStructuredError?: true; toolOutput: string;
+            plannedToolArgs?: Record<string,unknown>; allInputText: string; sessionId?: string;
+          };
+
+          export function forChild(rows: Event[], child: Identity) {
+            return rows.filter(row => row.session === digest(child.key) &&
+              row.child === digest(child.sessionId) && row.worktree === digest(child.worktreeId) &&
+              row.canonicalRoot === digest(child.root));
+          }
+
+          export function origin(rows: Event[], child: Identity, dir: string) {
+            const match = forChild(rows, child);
+            ensure(!rows.some(r => ["fresh", "staged", "exec"].includes(r.event)), "premature-completion-or-read");
+            const valid = match.filter((bound, i) => {
+              if (bound.event !== "bound" || !bound.bridge || !bound.managed || !bound.docker ||
+                  !bound.distinct || !bound.rw || !bound.root || !bound.cwd || bound.subdir !== dir ||
+                  bound.root === digest(child.root) || bound.canonical !== digest(child.cwd) ||
+                  bound.canonical === bound.cwd || (bound.root === bound.cwd) !== (dir === "root")) return false;
+              const j = match.findIndex((m,k) => k > i && m.bridge === bound.bridge &&
+                m.event === "media" && m.noOverride === true && m.admitted === true &&
+                m.requester === bound.session && m.canonical === bound.canonical &&
+                m.cwd === bound.cwd && m.root === bound.root);
+              return j > i && match.some((r,k) => k > j && r.event === "closed" && r.bridge === bound.bridge);
+            });
+            ensure(valid.length > 0, "missing-admitted-and-closed-owner");
+            return valid;
+          }
+
+          function matchesBinding(bound: Event, original: Event) {
+            return bound.event === "bound" && bound.managed && bound.docker && bound.rw && bound.distinct &&
+              bound.canonical === original.canonical && bound.root === original.root &&
+              bound.cwd === original.cwd && bound.subdir === original.subdir;
+          }
+          export function completion(rows: Event[], allowed: Event[], receipt: string) {
+            const acquisitions = rows.filter(r => r.event === "fresh");
+            const staged = rows.filter(r => r.event === "staged");
+            ensure(acquisitions.length === 1 && staged.length === 1, "missing-or-repeated-stage");
+            const a = acquisitions[0], s = staged[0], base = allowed.find(r => r.bridge === a.origin);
+            ensure(base && a.fresh === true && a.bridge && a.bridge !== base.bridge &&
+              a.rw && a.docker && a.canonical === base.canonical && a.root === base.root &&
+              a.cwd === base.cwd, "fresh-bridge-mismatch");
+            ensure(rows.slice(0,rows.indexOf(a)).some(b => b.bridge === a.bridge && matchesBinding(b,base)) &&
+              rows.indexOf(a) < rows.indexOf(s) && s.bridge === a.bridge && s.root === base.root && s.detached &&
+              s.file === digest(receipt) && s.bytes === fixture.length && s.sha256 === expected,
+              "detached-bytes-or-receipt-mismatch");
+            ensure(!rows.some(r => r.event === "exec"), "read-before-followup");
+            return {base, fresh:a.bridge};
+          }
+          export function verifyFollowup(rows: Event[], base: Event, fresh: string) {
+            const bound = rows.find(r => r.bridge && r.bridge !== base.bridge && r.bridge !== fresh && matchesBinding(r,base));
+            ensure(bound, "followup-not-bound-to-same-child");
+            const executions = rows.filter(r => r.event === "exec");
+            // Some backends finalize via the persistent exec capability. An actual linked
+            // shell output and a matching read-turn Docker binding are always required.
+            if (executions.length) {
+              ensure(executions.some(e => e.exitCode === 0 && rows.slice(0,rows.indexOf(e)).some(r =>
+                matchesBinding(r,base) && r.bridge === e.bridge && r.bridge !== base.bridge && r.bridge !== fresh)),
+                "container-exec-failed");
+            }
+          }
+
+          export function parseReceipt(texts: string[]) {
+            ensure(!texts.some(s => /Sandbox copy unavailable/i.test(s)), "sandbox-copy-unavailable");
+            const receipts = new Set<string>();
+            for (const text of texts) {
+              for (const m of text.matchAll(/Sandbox file:\s*("(?:[^"\\]|\\.)*")/gu)) {
+                const file = JSON.parse(m[1]);
+                ensure(/^media\/inbound\/openclaw-staged-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\/[-A-Za-z0-9._]+\.png$/u.test(file), "invalid-receipt");
+                receipts.add(file);
+              }
+            }
+            ensure(receipts.size === 1, "missing-or-ambiguous-receipt");
+            return [...receipts][0];
+          }
+
+          export function linkedTool(rows: ModelRequest[], name: string) {
+            const planned = rows.filter(r => r.plannedToolName === name);
+            ensure(planned.length === 1 && planned[0].plannedToolCallId, "missing-or-repeated-tool");
+            const p = planned[0];
+            const out = rows.find(r => r.cursor > p.cursor &&
+              (r.toolOutputCallId === p.plannedToolCallId ||
+                (p.plannedToolItemId && r.toolOutputCallId === p.plannedToolCallId + "|" + p.plannedToolItemId)));
+            ensure(out && !out.toolOutputStructuredError && out.sessionId === p.sessionId, "missing-or-failed-tool-result");
+            return { plan:p, output:out.toolOutput };
+          }
+          export function readProof(rows: ModelRequest[], rel: string) {
+            const {plan,output} = linkedTool(rows, "exec");
+            const command = plan.plannedToolArgs?.command;
+            ensure(plan.allInputText.includes("DOCKER_READ_PROOF RELPATH=" + rel) &&
+                typeof command === "string" && command.includes("'/workspace/" + rel + "'") &&
+                command.includes("/.dockerenv") && command.includes("/proc/self/mountinfo") &&
+                command.includes("sha256sum") && !command.includes(expected), "wrong-read-command");
+            const found = [...output.matchAll(/CONTAINER_READ\s+(\d+)\s+([a-f0-9]{64})\b/gu)];
+            ensure(found.length === 1 && Number(found[0][1]) === fixture.length &&
+              found[0][2] === expected, "container-byte-mismatch");
+            return { bytes:Number(found[0][1]), sha256:found[0][2] };
+          }
+          QA_FILE_END
+          cat > report.py <<'QA_FILE_END'
+          """Emit only allowlisted evidence from a fresh QA checkout. Require both cases."""
+          import json, sys
+          from pathlib import Path
+          head = '688e8ee3413ec1a24d91dc068c60b748e35abb22'
+          expected = '431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460'
+          steps = ['begin','gateway-ready','registered-parent-and-child','generating-turn-ended',
+                   'admitted-original-closed-while-png-held','released-provider',
+                   'fresh-bridge-and-receipt','followup','pass']
+          dirs = ['root','chapters/one']
+          contract = {
+            'begin':dict(bytes=68,sha256=expected),
+            steps[4]:dict(docker=True,managed=True,rw=True,distinct=True,noOverride=True,canonical=True),
+            steps[6]:dict(detached=True,fresh=True,matchingReceipt=True),
+            'pass':dict(verifiedMount=True,networkNone=True,sameChild=True,distinctTurn=True,containerRead=True,bytes=68,sha256=expected),
+          }
+          evidence = Path('qa-docker-attest.jsonl')
+          if not evidence.is_file():
+              sys.exit("INCOMPLETE: No test evidence. Check runner preparation or test discovery.")
+          rows = [json.loads(line) for line in evidence.read_text().splitlines()]
+          valid = bool(rows)
+          for row in rows:
+              step, directory = row.get('step'),row.get('dir')
+              if row.get('ref') != head or step not in steps + ['failed'] or directory not in dirs:
+                  sys.exit("INCOMPLETE: Unexpected observation or revision.")
+              if step == 'failed':
+                  code = row.get('code')
+                  print(directory,'stopped',code if code in {
+                    'wait-expired','nonroot-required','unverified-test-image','missing-test-container','missing-or-ambiguous-workspace-mount','loopback-image-provider-required','loopback-model-required',
+                    'image-not-pending','background-request-absent','lost-delayed-response','unrequested-early-exec',
+                    'sandbox-copy-unavailable','early-execution','repeated-request-or-turn','unexpected-repeat-or-copy-warning',
+                    'premature-completion-or-read','missing-admitted-and-closed-owner','missing-or-repeated-stage',
+                    'fresh-bridge-mismatch','detached-bytes-or-receipt-mismatch','read-before-followup',
+                    'followup-not-bound-to-same-child','container-exec-failed','invalid-receipt',
+                    'missing-or-ambiguous-receipt','missing-or-repeated-tool','missing-or-failed-tool-result',
+                    'wrong-read-command','container-byte-mismatch'
+                  } else 'fixture-error')
+                  valid = False
+                  continue
+              required = contract.get(step,{})
+              if any(type(row.get(k)) is not type(v) or row.get(k) != v for k,v in required.items()):
+                  sys.exit("INCOMPLETE: Missing or conflicting evidence.")
+              print(directory,step,*(f"{k}={v}" for k,v in required.items()))
+          for directory in dirs:
+              observed = [row['step'] for row in rows if row['dir']==directory]
+              if observed != steps:
+                  valid = False
+                  print(directory,"incomplete")
+          if not valid or sys.argv[1:] != ["0"]:
+              sys.exit("INCOMPLETE: Both checks and a clean test process exit are required.")
+          print("PASS docker-media", head, "2/2 cases")
+          QA_FILE_END
+          cat > run.sh <<'QA_FILE_END'
+          #!/usr/bin/env bash
+          # Run only in a fresh, disposable Linux checkout with dependencies already installed.
+          set -euo pipefail
+          umask 077
+          here="$(cd "$(dirname "$0")" && pwd -P)"
+          head=688e8ee3413ec1a24d91dc068c60b748e35abb22
+          test "$(git rev-parse HEAD)" = "$head"
+          test "$(uname -s)" = Linux
+          test "$(id -u)" -ne 0
+          test "$(node -p 'process.versions.node.split(".")[0]')" = 24
+          test "$(pnpm --version)" = 12.15.0
+          test -d node_modules
+          git diff --exit-code --quiet HEAD -- src extensions test scripts package.json pnpm-lock.yaml
+          test ! -e qa-docker-attest.jsonl
+          case_dir=test/e2e/qa-lab/media
+          test_file="$case_dir/docker-media.e2e.test.ts"
+          for item in "$here"/*.ts; do test ! -e "$case_dir/$(basename "$item")"; done
+          docker version --format 'Docker server {{.Server.Version}}'
+          token="$(python3 -c 'import uuid;print(uuid.uuid4().hex[:12])')"
+          export OC_PROOF_IMAGE="oc-qa-media:$token" OC_PROOF_PREFIX="oc-qm-$token-"
+          temp="$(mktemp -d)"
+          cleanup(){
+            local rc=$?
+            trap - EXIT
+            # Remove only the uniquely named disposable test objects from this run.
+            while IFS=' ' read -r id name image; do
+              if [[ "$name" == "$OC_PROOF_PREFIX"* && "$image" == "$OC_PROOF_IMAGE" && -n "$id" ]]; then
+                docker rm -f "$id" >/dev/null || rc=1
+              fi
+            done < <(docker ps -a --no-trunc --filter "name=$OC_PROOF_PREFIX" --format '{{.ID}} {{.Names}} {{.Image}}')
+            if docker image inspect "$OC_PROOF_IMAGE" >/dev/null 2>&1; then
+              docker image rm "$OC_PROOF_IMAGE" >/dev/null || rc=1
+            fi
+            rm -rf -- "$temp"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          echo "Pinned source $head with temporary QA observers"
+          python3 "$here/witness.py"
+          python3 "$here/planner.py"
+          cp "$here"/*.ts "$case_dir/"
+          echo "Preparing the pinned OpenClaw Docker sandbox"
+          DOCKER_BUILDKIT=1 docker build --quiet -t "$OC_PROOF_IMAGE" -f scripts/docker/sandbox/Dockerfile scripts/docker/sandbox
+          echo "Preparing the E2E runtime"
+          if ! OPENCLAW_BUILD_PRIVATE_QA=1 node scripts/prepare-vitest-runtime.mjs --with-ai-package >"$temp/prepare.log" 2>&1; then
+            echo "E2E runtime preparation failed."
+            exit 1
+          fi
+          echo "Starting Gateway tests for root and chapters/one"
+          status=0
+          OPENCLAW_BUILD_PRIVATE_QA=1 OPENCLAW_E2E_USE_PREBUILT_DIST=1 OPENCLAW_E2E_WORKERS=1 \
+            node scripts/run-vitest.mjs run --config test/vitest/vitest.e2e.config.ts "$test_file" \
+            --maxWorkers=1 --hookTimeout=120000 >"$temp/test.log" 2>&1 || status=$?
+          echo "Vitest exit $status"
+          python3 "$here/report.py" "$status"
+          QA_FILE_END
+          cat > witness.py <<'QA_FILE_END'
+          """Install observations only in a disposable QA checkout, before compiling it."""
+          from pathlib import Path
+          from hashlib import sha256
+
+          base = Path("src/agents")
+          helper = base / "sandbox/docker-proof-witness.ts"
+          local = base / "sandbox/local-workspace.ts"
+          media = base / "tools/media-generate-background.ts"
+          result = base / "tools/media-generate-result-shared.ts"
+          source = {}
+          for path, expected in {
+              local: "ac685bf2529e174ef89b6484dfba521c438dcca4b9526095b49d46977e6cd60f",
+              media: "12a64959544196aeef764c40da8ac7ea9448cac8b16fae8873f4d359bb5d3000",
+              result: "d71d7cf8b56af1abb8c53ea7dadf91b56058817de3a35cd4127b561e14b91a96",
+          }.items():
+              data = path.read_bytes()
+              if sha256(data).hexdigest() != expected or helper.exists():
+                  raise SystemExit(f"Expected clean PR source at {path}")
+              source[path] = data.decode()
+
+          def insert(path, anchor, extra, before=False):
+              if source[path].count(anchor) != 1:
+                  raise SystemExit(f"Ambiguous witness anchor in {path}")
+              source[path] = source[path].replace(anchor, extra + anchor if before else anchor + extra)
+
+          # All names written to the event trace are digests or random object references.
+          # Never retain a real bridge or owner, modify the result or mask an application error.
+          source[helper] = r'''import { createHash, randomUUID } from "node:crypto";
+          import { appendFileSync } from "node:fs";
+          import { join } from "node:path";
+
+          type Ownership = {
+            child: string | null;
+            worktree: string | null;
+            canonicalRoot: string | null;
+          };
+          type Ref = Partial<Ownership> & { bridge: string; session: string | null };
+          // Separate bundle chunks may each import this test-only module. Identify bridge
+          // instances across those copies without retaining any application objects.
+          const tag = Symbol.for("openclaw.qa.dockerProof.identities");
+          const realm = globalThis as typeof globalThis & {
+            [tag]?: { refs: WeakMap<object, Ref>; ownership: WeakMap<object, Ownership> };
+          };
+          const { refs, ownership } = (realm[tag] ??= {
+            refs: new WeakMap<object, Ref>(),
+            ownership: new WeakMap<object, Ownership>(),
+          });
+          export function proofHash(s?: string | Uint8Array) {
+            return s === undefined ? null : createHash("sha256").update(s).digest("hex");
+          }
+          export function proofRef(bridge: object, key?: string) {
+            let ref = refs.get(bridge);
+            if (!ref) {
+              ref = { bridge: randomUUID(), session: proofHash(key) };
+              refs.set(bridge, ref);
+            }
+            return ref;
+          }
+          export function proofOwner(owner: object, child: string, worktree: string, canonicalRoot: string) {
+            ownership.set(owner, {
+              child: proofHash(child), worktree: proofHash(worktree), canonicalRoot: proofHash(canonicalRoot),
+            });
+          }
+          export function proofBind(owner: object, bridge: object, key: string) {
+            const ref = proofRef(bridge, key);
+            Object.assign(ref, ownership.get(owner));
+            refs.set(owner, ref);
+          }
+          export function proofEvent(event: string, object: object, fields: Record<string,unknown> = {}) {
+            const ref = refs.get(object);
+            if (!ref) return;
+            const root = process.env.OPENCLAW_QA_TEMP_ROOT;
+            if (!root || process.env.OPENCLAW_STATE_DIR !== join(root,"state")) return;
+            const dest = join(root,"state","docker-proof.jsonl");
+            try {
+              appendFileSync(dest, JSON.stringify({event, at: Date.now(), ...ref, ...fields})+"\n", {mode: 0o600});
+            } catch {
+              // The QA consumer requires a complete trace. Do not change the agent's outcome.
+              process.stderr.write("Docker proof trace unavailable\n");
+            }
+          }
+          '''
+          insert(local, '    const canonicalCwd = params.workspaceDir ?? owner.worktree.path;',
+                 '\n    proofOwner(assertCurrent, owner.sessionId, owner.worktree.id, owner.worktree.path);')
+          insert(local, '    if (disposed && retained === 0) {\n      lifetime.dispose();',
+                 '\n      proofEvent("closed", assertCurrent);')
+          insert(local, '      canonicalCwd: projection.canonicalCwd,\n    });', '''
+              proofBind(projection.assertCurrent, bridge, sandbox.sessionKey);
+              const relativeCwd = path.relative(sandbox.workspaceDir, projection.workspaceCwd);
+              proofEvent("bound", bridge, {
+                subdir: !relativeCwd ? "root" : relativeCwd === "chapters/one" ? "chapters/one" : "other",
+                canonical: proofHash(projection.canonicalCwd), root: proofHash(sandbox.workspaceDir),
+                cwd: proofHash(projection.workspaceCwd), rw: sandbox.workspaceAccess === "rw",
+                docker: sandbox.backendId === "docker", managed: sandbox.workspaceSource === "managed-worktree",
+                distinct: projection.canonicalCwd !== projection.workspaceCwd,
+              });''')
+          insert(local, '      await finalize?.({ ...params, token: pending.token });\n      await projection.checkpoint();',
+                 '\n      proofEvent("exec", projection.assertCurrent, {exitCode: params.exitCode});')
+          insert(media, '  const readOutputPolicy = (config: OpenClawConfig) => ({', '''  if (outputSandbox && providerKey === "imageGenerationProviders") {
+              proofEvent("media", outputSandbox.bridge, {
+                noOverride: options?.spawnWorkspaceDir === undefined,
+                admitted: admittedWorkspaceDir !== undefined,
+                canonical: proofHash(admittedWorkspaceDir), root: proofHash(outputSandbox.root),
+                cwd: proofHash(options?.workspaceDir), requester: proofHash(sandboxSessionKey),
+              });
+            }
+          ''', before=True)
+          insert(media, '          return {\n            root: sandbox.workspaceDir,', '''          if (providerKey === "imageGenerationProviders") {
+                      proofEvent("fresh", sandbox.fsBridge, {
+                        origin: proofRef(outputSandbox.bridge).bridge,
+                        fresh: sandbox.fsBridge !== outputSandbox.bridge,
+                        canonical: proofHash(options?.spawnWorkspaceDir ?? admittedWorkspaceDir ?? options?.workspaceDir),
+                        root: proofHash(sandbox.workspaceDir), cwd: proofHash(sandbox.workspaceCwd),
+                        rw: sandbox.workspaceAccess === "rw", docker: sandbox.backendId === "docker",
+                      });
+                    }
+          ''', before=True)
+          insert(result, '        sandboxPaths.push(filePath);', '''
+                  proofEvent("staged", bridge, {
+                    file: proofHash(filePath), root: proofHash(root),
+                    bytes: buffer.byteLength, sha256: proofHash(buffer), detached: Boolean(params.taskHandle?.detach),
+                  });''')
+          for path, names in [(local, "proofHash, proofEvent, proofBind, proofOwner"), (media, "proofHash, proofEvent, proofRef"),
+                              (result, "proofHash, proofEvent")]:
+              source[path] = f'import {{ {names} }} from "../sandbox/docker-proof-witness.js";\n' + source[path]
+          for path, text in source.items():
+              path.write_text(text)
+          print("Installed disposable Docker QA observations")
+          QA_FILE_END
+      - name: Test detached image delivery in both working directories
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          mkdir -m 700 "$RUNNER_TEMP/qa-home"
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/qa-home" CI=true HUSKY=0 GIT_TERMINAL_PROMPT=0 \
+            bash --noprofile --norc "$RUNNER_TEMP/qa-engine/run.sh" | tee "$GITHUB_STEP_SUMMARY"
